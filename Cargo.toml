@@ -1,7 +1,8 @@
 [package]
 name = "ternary-curriculum"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+exclude = ["docs/"]
 license = "MIT"
 repository = "https://github.com/SuperInstance/ternary-curriculum"
 description = "Curriculum learning for ternary agents — progressively harder environments that train better strategies"
