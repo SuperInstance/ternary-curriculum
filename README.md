@@ -24,13 +24,11 @@ $$d(i) = d_{\text{start}} + (d_{\text{end}} - d_{\text{start}}) \cdot \frac{i}{S
 **Exponential**:
 $$d(i) = d_{\text{start}} \cdot \left(\frac{d_{\text{end}}}{d_{\text{start}}}\right)^{i/S}$$
 
-**Adaptive**: Adjusts step size based on mastery rate $\rho$:
+**Adaptive**: moves with the mastery rate $\rho$, in steps of $\Delta = (d_{\text{end}} - d_{\text{start}}) / S$:
 
-$$\alpha_t = \begin{cases} 1.5 & \rho_t > 0.8 \;\text{(accelerate)} \\ 0.5 & \rho_t < 0.4 \;\text{(slow down)} \\ 1.0 & \text{otherwise} \end{cases}$$
+$$d_{t+1} = \begin{cases} d_t + \Delta & \rho_t > 0.8 \;\text{(harder)} \\ d_t - \Delta & \rho_t < 0.4 \;\text{(easier)} \\ d_t & \text{otherwise} \end{cases}$$
 
-$$d_{t+1} = \text{clamp}(d_t + \Delta \cdot \alpha_t, \; d_{\text{start}}, \; d_{\text{end}})$$
-
-The adaptive schedule uses exponential moving average: $\alpha \leftarrow 0.7\alpha + 0.3\alpha_{\text{target}}$ for smooth transitions.
+and stays between the two bounds. A generated schedule has `S` lessons at $i = 0 \ldots S-1$, so the last one is one step short of $d_{\text{end}}$.
 
 ### Mastery Tracking
 
@@ -40,7 +38,7 @@ Each lesson has a success threshold $\theta$ and max attempts $M$. The tracker r
 |--------|-----------|
 | NotStarted | 0 attempts |
 | InProgress | < threshold met, attempts < M |
-| Mastered | score ≥ θ |
+| Mastered | the progression rule is met |
 | Failed | attempts = M without mastery |
 
 Mastery rate across the curriculum: $\rho = M_{\text{mastered}} / N_{\text{lessons}}$.
@@ -69,7 +67,7 @@ use ternary_curriculum::{Curriculum, DifficultySchedule, CurriculumTrainer, Less
 
 // Build a curriculum from a schedule
 let schedule = DifficultySchedule::linear(0.1, 1.0, 5);
-let curriculum = Curriculum::from_schedule("agent-training", &schedule);
+let curriculum = Curriculum::from_schedule("agent-training", &schedule).unwrap();
 let mut trainer = CurriculumTrainer::new(curriculum);
 
 // Train with a scoring function
@@ -80,10 +78,10 @@ let result = trainer.train(|lesson, state| {
     if difficulty < 0.3 { 1.0 }      // easy → pass
     else if difficulty < 0.7 { 0.6 }  // medium → marginal
     else { 0.2 }                       // hard → fail
-});
+}).unwrap();
 
 println!("{}", result.summary());
-// "Curriculum 'agent-training': 3/5 lessons completed, 60.0% mastery, ..."
+// "Curriculum 'agent-training': 5/5 lessons completed, 20.0% mastery, ..."
 ```
 
 ## API
@@ -96,7 +94,7 @@ println!("{}", result.summary());
 | `DifficultySchedule::exponential(start, end, steps)` | Exponential ramp |
 | `DifficultySchedule::adaptive(start, end, steps)` | Mastery-driven ramp |
 | `.difficulty_at(i) → f64` | Difficulty at step i |
-| `.update_mastery(rate)` | Adjust adaptive schedule |
+| `.update_mastery(rate) → Result` | Adjust adaptive schedule |
 
 ### Curriculum
 
@@ -124,9 +122,9 @@ The curriculum system implements the **γ + η = C** conservation principle thro
 
 - **γ (structure)**: the lesson sequence — ordered, with fixed difficulty progression
 - **η (dynamics)**: the agent's performance — the score stream that determines advancement
-- **C (conservation)**: the mastery invariant — the curriculum is complete when all lessons are mastered, and the schedule ensures the agent is never overwhelmed (η never exceeds γ capacity)
+- **C**: not something the code checks. A run ends when every lesson has been mastered or has used its attempts.
 
-The adaptive schedule directly embodies the γ-η balance: when the agent's η (performance perturbation) is strong (high mastery), the curriculum increases γ (difficulty) to match. When η is weak, γ decreases to provide scaffolding.
+The adaptive schedule raises the difficulty when recent lessons were mastered and lowers it when they were not.
 
 ## References
 

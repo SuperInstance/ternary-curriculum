@@ -6,6 +6,42 @@
 
 use std::time::{Duration, Instant};
 
+/// Most lessons in one generated curriculum or scheduled run.
+pub const MAX_LESSONS: usize = 100_000;
+
+/// Most attempts one lesson may allow.
+pub const MAX_ATTEMPTS: usize = 1_000_000;
+
+/// Why a request was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CurriculumError {
+    /// A difficulty, bound or mastery rate that cannot be used.
+    InvalidSchedule,
+    /// A lesson with a non-finite threshold or difficulty, or with
+    /// `max_attempts` of 0 or over [`MAX_ATTEMPTS`].
+    InvalidLesson { index: usize },
+    /// More than [`MAX_LESSONS`] lessons.
+    TooManyLessons { lessons: usize },
+    /// The training function returned NaN or an infinity.
+    InvalidScore { lesson: usize },
+    /// No lesson at this index.
+    NoSuchLesson { index: usize },
+}
+
+impl std::fmt::Display for CurriculumError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidSchedule => write!(f, "invalid schedule value"),
+            Self::InvalidLesson { index } => write!(f, "lesson {index} has invalid settings"),
+            Self::TooManyLessons { lessons } => write!(f, "{lessons} lessons is too many"),
+            Self::InvalidScore { lesson } => write!(f, "lesson {lesson}: score is not finite"),
+            Self::NoSuchLesson { index } => write!(f, "no lesson {index}"),
+        }
+    }
+}
+
+impl std::error::Error for CurriculumError {}
+
 // ── DifficultySchedule ──────────────────────────────────────────────────────
 
 /// Configurable difficulty ramp strategy.
@@ -74,30 +110,60 @@ impl DifficultySchedule {
         }
     }
 
-    /// Update adaptive schedule with the latest mastery rate.
-    pub fn update_mastery(&mut self, mastery_rate: f64) {
+    /// Check the bounds: finite, and for an exponential schedule both ends
+    /// nonzero with the same sign, or a start of 0 (which ramps linearly).
+    pub fn validate(&self) -> Result<(), CurriculumError> {
+        let ok = match *self {
+            Self::Linear { start, end, .. } => start.is_finite() && end.is_finite(),
+            Self::Exponential { start, end, .. } => {
+                start.is_finite() && end.is_finite() && (start == 0.0 || end / start > 0.0)
+            }
+            Self::Adaptive {
+                start,
+                end,
+                current,
+                ..
+            } => start.is_finite() && end.is_finite() && current.is_finite(),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(CurriculumError::InvalidSchedule)
+        }
+    }
+
+    /// Update an adaptive schedule with the latest mastery rate (0.0–1.0).
+    ///
+    /// Above 0.8 the difficulty moves towards `end`, below 0.4 it moves back
+    /// towards `start`, and in between it stays. Each move is
+    /// `(end - start) / steps`. Other schedules do not change.
+    pub fn update_mastery(&mut self, rate: f64) -> Result<(), CurriculumError> {
+        self.validate()?;
+        if !(0.0..=1.0).contains(&rate) {
+            return Err(CurriculumError::InvalidSchedule);
+        }
         if let Self::Adaptive {
             start,
             end,
+            steps,
             current,
-            mastery_rate: mr,
+            mastery_rate,
             acceleration,
-            ..
         } = self
         {
-            *mr = mastery_rate;
-            // If mastery is high, accelerate; if low, decelerate
-            let target_accel = if mastery_rate > 0.8 {
-                1.5
-            } else if mastery_rate < 0.4 {
-                0.5
-            } else {
+            *mastery_rate = rate;
+            *acceleration = if rate > 0.8 {
                 1.0
+            } else if rate < 0.4 {
+                -1.0
+            } else {
+                0.0
             };
-            *acceleration = *acceleration * 0.7 + target_accel * 0.3;
-            let step_size = (*end - *start) / 20.0; // granularity
-            *current = (*current + step_size * *acceleration).clamp(*start, *end);
+            let step = (*end - *start) / (*steps).max(1) as f64;
+            let (low, high) = (start.min(*end), start.max(*end));
+            *current = (*current + step * *acceleration).clamp(low, high);
         }
+        Ok(())
     }
 
     /// Total number of steps in this schedule.
@@ -189,20 +255,15 @@ impl Lesson {
 // ── Curriculum ──────────────────────────────────────────────────────────────
 
 /// Progression rule for how the agent moves between lessons.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum ProgressionRule {
     /// Advance after passing once.
+    #[default]
     PassOnce,
-    /// Advance after achieving `n` consecutive passes.
+    /// Advance after `n` consecutive passing scores (0 counts as 1).
     ConsecutivePasses(usize),
-    /// Advance when average score over all attempts exceeds threshold.
+    /// Advance when the average of all attempts reaches the threshold.
     AverageScore,
-}
-
-impl Default for ProgressionRule {
-    fn default() -> Self {
-        Self::PassOnce
-    }
 }
 
 /// An ordered sequence of lessons with progression rules.
@@ -214,10 +275,6 @@ pub struct Curriculum {
     lessons: Vec<Lesson>,
     /// How the agent progresses between lessons.
     pub progression: ProgressionRule,
-    /// Whether to allow revisiting previous lessons for review.
-    pub allow_review: bool,
-    /// Review threshold: if mastery drops below this, trigger review.
-    pub review_threshold: f64,
 }
 
 impl Curriculum {
@@ -227,8 +284,6 @@ impl Curriculum {
             name: name.to_string(),
             lessons: Vec::new(),
             progression: ProgressionRule::default(),
-            allow_review: true,
-            review_threshold: 0.5,
         }
     }
 
@@ -263,22 +318,77 @@ impl Curriculum {
         self
     }
 
-    /// Enable or disable review.
-    pub fn with_review(mut self, allow: bool) -> Self {
-        self.allow_review = allow;
-        self
-    }
-
     /// Build a curriculum from a difficulty schedule, generating one lesson per step.
-    pub fn from_schedule(name: &str, schedule: &DifficultySchedule) -> Self {
+    pub fn from_schedule(
+        name: &str,
+        schedule: &DifficultySchedule,
+    ) -> Result<Self, CurriculumError> {
+        schedule.validate()?;
+        check_count(schedule.steps())?;
         let mut curriculum = Self::new(name);
         for i in 0..schedule.steps() {
             let difficulty = schedule.difficulty_at(i);
             let lesson = Lesson::new(i, difficulty);
             curriculum.add_lesson(lesson);
         }
-        curriculum
+        Ok(curriculum)
     }
+}
+
+fn check_count(lessons: usize) -> Result<(), CurriculumError> {
+    if lessons > MAX_LESSONS {
+        Err(CurriculumError::TooManyLessons { lessons })
+    } else {
+        Ok(())
+    }
+}
+
+fn check_lesson(index: usize, lesson: &Lesson) -> Result<(), CurriculumError> {
+    if lesson.success_threshold.is_finite()
+        && lesson.difficulty.is_finite()
+        && (1..=MAX_ATTEMPTS).contains(&lesson.max_attempts)
+    {
+        Ok(())
+    } else {
+        Err(CurriculumError::InvalidLesson { index })
+    }
+}
+
+/// Attempt one lesson until the rule is met or the attempts run out.
+fn run_lesson<F>(
+    index: usize,
+    lesson: &Lesson,
+    rule: &ProgressionRule,
+    tracker: &mut MasteryTracker,
+    train_fn: &mut F,
+) -> Result<LessonState, CurriculumError>
+where
+    F: FnMut(&Lesson, &LessonState) -> f64,
+{
+    check_lesson(index, lesson)?;
+    let mut state = LessonState::new();
+    let mut total = 0.0;
+    let mut streak = 0usize;
+    while !state.passed && state.attempt < lesson.max_attempts {
+        let score = train_fn(lesson, &state);
+        if !score.is_finite() {
+            return Err(CurriculumError::InvalidScore { lesson: index });
+        }
+        state.record(score);
+        total += score;
+        streak = if lesson.is_passed(score) {
+            streak + 1
+        } else {
+            0
+        };
+        let met = match rule {
+            ProgressionRule::PassOnce => lesson.is_passed(score),
+            ProgressionRule::ConsecutivePasses(n) => streak >= (*n).max(1),
+            ProgressionRule::AverageScore => lesson.is_passed(total / state.attempt as f64),
+        };
+        state.passed = tracker.record(index, score, met, lesson.max_attempts)?;
+    }
+    Ok(state)
 }
 
 // ── MasteryTracker ──────────────────────────────────────────────────────────
@@ -341,35 +451,63 @@ impl MasteryTracker {
         }
     }
 
-    /// Get the status of lesson `i`.
-    pub fn status(&self, index: usize) -> &LessonStatus {
-        &self.statuses[index]
+    /// Get the status of lesson `i`, or `None` if there is no such lesson.
+    pub fn status(&self, index: usize) -> Option<&LessonStatus> {
+        self.statuses.get(index)
     }
 
-    /// Record an attempt on lesson `i` with the given score.
-    /// Returns `true` if the lesson is now mastered.
-    pub fn record_attempt(&mut self, index: usize, score: f64, lesson: &Lesson) -> bool {
-        let current = &self.statuses[index];
-        let attempts = current.attempts() + 1;
-        let best_score = score.max(current.best_score());
-
-        let mastered = lesson.is_passed(score) && attempts <= lesson.max_attempts;
-
-        if mastered {
-            self.statuses[index] = LessonStatus::Mastered { attempts, score };
-        } else if attempts >= lesson.max_attempts {
-            self.statuses[index] = LessonStatus::Failed {
-                attempts,
-                best_score,
-            };
-        } else {
-            self.statuses[index] = LessonStatus::InProgress {
-                attempts,
-                best_score,
-            };
+    /// Record an attempt on lesson `i`, passing on this score alone.
+    /// Returns `true` if the lesson is mastered.
+    ///
+    /// [`CurriculumTrainer`] applies the curriculum's progression rule
+    /// instead.
+    pub fn record_attempt(
+        &mut self,
+        index: usize,
+        score: f64,
+        lesson: &Lesson,
+    ) -> Result<bool, CurriculumError> {
+        if !score.is_finite() {
+            return Err(CurriculumError::InvalidScore { lesson: index });
         }
+        self.record(index, score, lesson.is_passed(score), lesson.max_attempts)
+    }
 
-        mastered
+    fn record(
+        &mut self,
+        index: usize,
+        score: f64,
+        passed: bool,
+        max_attempts: usize,
+    ) -> Result<bool, CurriculumError> {
+        let current = self
+            .statuses
+            .get_mut(index)
+            .ok_or(CurriculumError::NoSuchLesson { index })?;
+        // A mastered lesson stays mastered.
+        if current.is_mastered() {
+            return Ok(true);
+        }
+        let attempts = current.attempts().saturating_add(1);
+        let best_score = match current {
+            LessonStatus::NotStarted => score,
+            _ => score.max(current.best_score()),
+        };
+        let mastered = passed && attempts <= max_attempts;
+        *current = if mastered {
+            LessonStatus::Mastered { attempts, score }
+        } else if attempts >= max_attempts {
+            LessonStatus::Failed {
+                attempts,
+                best_score,
+            }
+        } else {
+            LessonStatus::InProgress {
+                attempts,
+                best_score,
+            }
+        };
+        Ok(mastered)
     }
 
     /// Number of mastered lessons.
@@ -430,7 +568,7 @@ impl MasteryTracker {
 // ── LessonState ─────────────────────────────────────────────────────────────
 
 /// Mutable state for a lesson being trained.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LessonState {
     /// Current attempt number (0-indexed).
     pub attempt: usize,
@@ -458,7 +596,7 @@ impl LessonState {
 
     /// Best score so far.
     pub fn best_score(&self) -> f64 {
-        self.scores.iter().copied().fold(0.0_f64, f64::max)
+        self.scores.iter().copied().reduce(f64::max).unwrap_or(0.0)
     }
 
     /// Average score so far.
@@ -569,103 +707,66 @@ impl CurriculumTrainer {
     /// Train through the curriculum using the provided training function.
     ///
     /// The training function receives the current `Lesson` and `LessonState`,
-    /// and should return the score for that attempt (0.0–1.0).
-    pub fn train<F>(&mut self, mut train_fn: F) -> CurriculumResult
+    /// and should return the score for that attempt. A lesson is mastered
+    /// when the curriculum's [`ProgressionRule`] is met within
+    /// `max_attempts`; either way training then moves to the next lesson.
+    pub fn train<F>(&mut self, mut train_fn: F) -> Result<CurriculumResult, CurriculumError>
     where
         F: FnMut(&Lesson, &LessonState) -> f64,
     {
         let start = Instant::now();
         let n = self.curriculum.len();
+        check_count(n)?;
         let mut tracker = MasteryTracker::new(n);
-        let mut lesson_states: Vec<LessonState> = (0..n).map(|_| LessonState::new()).collect();
-        let mut completed = 0;
-
+        let mut lesson_states = Vec::with_capacity(n);
         for (i, lesson) in self.curriculum.lessons().iter().enumerate() {
-            let state = &mut lesson_states[i];
-
-            loop {
-                let score = train_fn(lesson, state);
-                state.record(score);
-
-                let mastered = tracker.record_attempt(i, score, lesson);
-                if mastered {
-                    state.passed = true;
-                    completed += 1;
-                    break;
-                }
-
-                // Check if we've exhausted attempts
-                if state.attempt >= lesson.max_attempts {
-                    completed += 1;
-                    break;
-                }
-            }
+            let rule = &self.curriculum.progression;
+            lesson_states.push(run_lesson(i, lesson, rule, &mut tracker, &mut train_fn)?);
         }
-
-        let duration = start.elapsed();
-        let mastery_rate = tracker.mastery_rate();
-
-        CurriculumResult {
-            curriculum_name: self.curriculum.name.clone(),
-            lessons_completed: completed,
-            total_lessons: n,
-            mastery_rate,
-            duration,
-            lesson_states,
-            mastery: tracker,
-        }
+        Ok(self.result(start, tracker, lesson_states))
     }
 
-    /// Train with a schedule, generating lessons dynamically.
+    /// Train with a schedule, generating one lesson per step.
+    ///
+    /// The lessons use the default threshold and attempt limit, and this
+    /// curriculum's progression rule; its own lessons are not used. After
+    /// each lesson an adaptive schedule is told the share of finished lessons
+    /// that were mastered.
     pub fn train_with_schedule<F>(
         &mut self,
         schedule: &mut DifficultySchedule,
         mut train_fn: F,
-    ) -> CurriculumResult
+    ) -> Result<CurriculumResult, CurriculumError>
     where
         F: FnMut(&Lesson, &LessonState) -> f64,
     {
         let start = Instant::now();
+        schedule.validate()?;
         let n = schedule.steps();
+        check_count(n)?;
         let mut tracker = MasteryTracker::new(n);
-        let mut lesson_states: Vec<LessonState> = (0..n).map(|_| LessonState::new()).collect();
-        let mut completed = 0;
-
+        let mut lesson_states = Vec::with_capacity(n);
         for i in 0..n {
-            let difficulty = schedule.difficulty_at(i);
-            let lesson = Lesson::new(i, difficulty);
-            let state = &mut lesson_states[i];
-
-            loop {
-                let score = train_fn(&lesson, state);
-                state.record(score);
-
-                let mastered = tracker.record_attempt(i, score, &lesson);
-
-                // Update adaptive schedule
-                schedule.update_mastery(tracker.mastery_rate());
-
-                if mastered {
-                    state.passed = true;
-                    completed += 1;
-                    break;
-                }
-
-                if state.attempt >= lesson.max_attempts {
-                    completed += 1;
-                    break;
-                }
-            }
+            let lesson = Lesson::new(i, schedule.difficulty_at(i));
+            let rule = &self.curriculum.progression;
+            lesson_states.push(run_lesson(i, &lesson, rule, &mut tracker, &mut train_fn)?);
+            schedule.update_mastery(tracker.mastered_count() as f64 / (i + 1) as f64)?;
         }
+        Ok(self.result(start, tracker, lesson_states))
+    }
 
-        let duration = start.elapsed();
-
+    fn result(
+        &self,
+        start: Instant,
+        tracker: MasteryTracker,
+        lesson_states: Vec<LessonState>,
+    ) -> CurriculumResult {
         CurriculumResult {
             curriculum_name: self.curriculum.name.clone(),
-            lessons_completed: completed,
-            total_lessons: n,
+            lessons_completed: lesson_states.len(),
+            total_lessons: lesson_states.len(),
             mastery_rate: tracker.mastery_rate(),
-            duration,
+            duration: start.elapsed(),
             lesson_states,
             mastery: tracker,
         }
@@ -718,8 +819,8 @@ mod tests {
     fn test_adaptive_schedule_updates() {
         let mut s = DifficultySchedule::adaptive(0.1, 1.0, 10);
         let initial = s.difficulty_at(0);
-        s.update_mastery(0.9); // high mastery → accelerate
-                               // Current should have moved
+        s.update_mastery(0.9).unwrap(); // high mastery → accelerate
+                                        // Current should have moved
         assert!(s.difficulty_at(0) >= initial);
     }
 
@@ -766,7 +867,7 @@ mod tests {
     #[test]
     fn test_curriculum_from_schedule() {
         let schedule = DifficultySchedule::linear(0.1, 1.0, 5);
-        let c = Curriculum::from_schedule("test", &schedule);
+        let c = Curriculum::from_schedule("test", &schedule).unwrap();
         assert_eq!(c.len(), 5);
     }
 
@@ -790,9 +891,9 @@ mod tests {
     fn test_tracker_record_mastered() {
         let mut t = MasteryTracker::new(1);
         let lesson = Lesson::new(0, 0.5).with_success_threshold(0.6);
-        let mastered = t.record_attempt(0, 0.8, &lesson);
+        let mastered = t.record_attempt(0, 0.8, &lesson).unwrap();
         assert!(mastered);
-        assert!(t.status(0).is_mastered());
+        assert!(t.status(0).unwrap().is_mastered());
     }
 
     #[test]
@@ -801,17 +902,17 @@ mod tests {
         let lesson = Lesson::new(0, 0.5)
             .with_success_threshold(0.9)
             .with_max_attempts(2);
-        t.record_attempt(0, 0.3, &lesson);
-        let mastered = t.record_attempt(0, 0.4, &lesson);
+        t.record_attempt(0, 0.3, &lesson).unwrap();
+        let mastered = t.record_attempt(0, 0.4, &lesson).unwrap();
         assert!(!mastered);
-        assert!(t.status(0).is_failed());
+        assert!(t.status(0).unwrap().is_failed());
     }
 
     #[test]
     fn test_tracker_mastery_rate() {
         let mut t = MasteryTracker::new(2);
         let lesson = Lesson::new(0, 0.5).with_success_threshold(0.5);
-        t.record_attempt(0, 0.8, &lesson);
+        t.record_attempt(0, 0.8, &lesson).unwrap();
         assert!((t.mastery_rate() - 0.5).abs() < 1e-9);
     }
 
@@ -822,10 +923,10 @@ mod tests {
             .with_success_threshold(0.6)
             .with_max_attempts(2);
         // Lesson 0: mastered with score just above threshold
-        t.record_attempt(0, 0.65, &lesson);
+        t.record_attempt(0, 0.65, &lesson).unwrap();
         // Lesson 1: failed
-        t.record_attempt(1, 0.3, &lesson);
-        t.record_attempt(1, 0.4, &lesson);
+        t.record_attempt(1, 0.3, &lesson).unwrap();
+        t.record_attempt(1, 0.4, &lesson).unwrap();
 
         let review = t.lessons_for_review(0.6);
         assert!(review.contains(&0)); // low mastery score
@@ -866,9 +967,9 @@ mod tests {
     #[test]
     fn test_trainer_perfect_score() {
         let schedule = DifficultySchedule::linear(0.1, 1.0, 5);
-        let curriculum = Curriculum::from_schedule("perfect", &schedule);
+        let curriculum = Curriculum::from_schedule("perfect", &schedule).unwrap();
         let mut trainer = CurriculumTrainer::new(curriculum);
-        let result = trainer.train(|_lesson, _state| 1.0);
+        let result = trainer.train(|_lesson, _state| 1.0).unwrap();
         assert!(result.fully_mastered());
         assert_eq!(result.lessons_completed(), 5);
     }
@@ -876,9 +977,9 @@ mod tests {
     #[test]
     fn test_trainer_all_fail() {
         let schedule = DifficultySchedule::linear(0.1, 1.0, 3);
-        let curriculum = Curriculum::from_schedule("fail", &schedule);
+        let curriculum = Curriculum::from_schedule("fail", &schedule).unwrap();
         let mut trainer = CurriculumTrainer::new(curriculum);
-        let result = trainer.train(|_lesson, _state| 0.1);
+        let result = trainer.train(|_lesson, _state| 0.1).unwrap();
         assert!(!result.fully_mastered());
         assert_eq!(result.lessons_completed(), 3);
     }
@@ -900,3 +1001,7 @@ mod tests {
         assert!(summary.contains("80.0%"));
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
