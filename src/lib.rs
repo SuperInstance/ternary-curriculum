@@ -358,9 +358,15 @@ impl MasteryTracker {
         if mastered {
             self.statuses[index] = LessonStatus::Mastered { attempts, score };
         } else if attempts >= lesson.max_attempts {
-            self.statuses[index] = LessonStatus::Failed { attempts, best_score };
+            self.statuses[index] = LessonStatus::Failed {
+                attempts,
+                best_score,
+            };
         } else {
-            self.statuses[index] = LessonStatus::InProgress { attempts, best_score };
+            self.statuses[index] = LessonStatus::InProgress {
+                attempts,
+                best_score,
+            };
         }
 
         mastered
@@ -713,7 +719,7 @@ mod tests {
         let mut s = DifficultySchedule::adaptive(0.1, 1.0, 10);
         let initial = s.difficulty_at(0);
         s.update_mastery(0.9); // high mastery → accelerate
-        // Current should have moved
+                               // Current should have moved
         assert!(s.difficulty_at(0) >= initial);
     }
 
